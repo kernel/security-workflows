@@ -69,9 +69,12 @@ jobs:
 
 ### `pr-risk.yml`
 
-Shadow-mode risk check for small PRs. When a PR is opened or marked ready, and on every push,
-it leaves one comment saying whether the PR would have been auto-approved and why. It never
-approves.
+Risk check for small PRs. When a PR is opened or marked ready, and on every push, it leaves
+one comment saying whether the PR would be auto-approved and why. By default it never
+approves. With `approve: true`, it also approves the head commit when the model rates the PR
+zero or low risk with at least medium confidence and no deny, and dismisses its own approval of
+an earlier commit when a later push no longer qualifies. The approval counts toward required
+reviews only if the app behind `ADMIN_APP_ID` has write access to the repository.
 
 These PRs are skipped with no comment: drafts, fork PRs, PRs whose author lacks write
 access to the repo (including bots), PRs over 50 changed lines, and PRs that touch a
@@ -93,6 +96,7 @@ jobs:
   classify:
     uses: kernel/security-workflows/.github/workflows/pr-risk.yml@main
     with:
+      approve: false  # true to approve PRs rated zero or low risk
       deny-paths: |
         packages/db/**
     secrets:
