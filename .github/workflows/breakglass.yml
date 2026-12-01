@@ -17,7 +17,7 @@ permissions: {}
 jobs:
   merge:
     if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/breakglass')
-    uses: kernel/security-workflows/.github/workflows/breakglass-merge.yml@main
+    uses: kernel/security-workflows/.github/workflows/breakglass-merge.yml@b840f27eaa9fbd7491ae9ea9affed9c0f9de3cc3
     # Named rather than `secrets: inherit`: this calls a workflow in another repository, and
     # inherit would hand it every secret this repo holds.
     secrets:
