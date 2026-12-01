@@ -469,6 +469,21 @@ class PRRiskTests(unittest.TestCase):
                 self.assertEqual(gh.dismissed, [8])
                 self.assertNotIn(": yes**", gh.updated[0][1])
 
+    def test_approval_without_a_comment_is_still_withdrawn(self):
+        # Someone deleted the sticky comment, then pushed a change that no longer qualifies.
+        cases = {
+            "ineligible": (pr(additions=80), {}, 0),
+            "classifier failure": (pr(), {"result": {"is_error": True, "result": "overloaded"}}, 1),
+        }
+        for name, (pull, kwargs, expected_code) in cases.items():
+            with self.subTest(name):
+                gh = FakeGitHub(pull, [file()], reviews=[review("old-sha", id=8)])
+                gate, code, _ = self.run_pr(gh, approving=True, **kwargs)
+                self.assertTrue(gate["approved"])
+                self.assertEqual(code, expected_code)
+                self.assertEqual(gh.dismissed, [8])
+                self.assertEqual(len(gh.created), 1)
+
     def test_withdraws_approval_when_head_moves_while_approving(self):
         gh = FakeGitHub(pr(), [file()], reviews=[review("newer", id=9)])
         gh.pull_reads = -1  # The head moves after the comment step's own check.
@@ -676,6 +691,7 @@ class PRRiskTests(unittest.TestCase):
         self.assertEqual(order, sorted(order, key=names.index))
         self.assertEqual(steps["Generate app token"]["with"]["permission-pull-requests"], "write")
         self.assertEqual(steps["Comment"]["env"]["APPROVE"], "${{ inputs.approve }}")
+        self.assertIn("steps.gather.outputs.approved == 'true'", steps["Generate app token"]["if"])
         self.assertEqual(steps["Gather"]["env"]["GH_TOKEN"], "${{ github.token }}")
         triggers = workflow[True]["workflow_call"]
         self.assertEqual(triggers["inputs"]["model"]["default"], "${{ vars.PI_PREFERRED_MODEL }}")

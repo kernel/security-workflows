@@ -441,6 +441,8 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
     pr = gh.pull(number)
     files = gh.files(number)
     existing = find_comment(gh.comments(number))
+    # Checked apart from the comment, which someone may have deleted while the approval stands.
+    approved = bool(bot_approvals(gh.reviews(number)))
     reason = ineligible_reason(pr, files, deny_patterns(extra_deny), gh.permission(pr["user"]["login"]))
     synthesized = {}
     if reason is None:
@@ -480,10 +482,12 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
         "changed_lines": pr["additions"] + pr["deletions"],
         "comment_id": existing["id"] if existing else None,
         "previous": previous_data(existing["body"]) if existing else None,
+        "approved": approved,
     }
     (out / "gate.json").write_text(json.dumps(gate, indent=2))
     write_output("eligible", "true" if reason is None else "false")
     write_output("commented", "true" if existing else "false")
+    write_output("approved", "true" if approved else "false")
     print(f"eligible={reason is None} reason={reason} existing_comment={bool(existing)}")
     return gate
 
@@ -649,9 +653,11 @@ def comment(gh: GitHub, number: int, workdir: Path, run_url: str, approving: boo
         except (OSError, ValueError) as err:
             print(f"::error::{err}")
             failed = True
-    if not gate["eligible"] and not gate["comment_id"]:
+    # Stay silent only when there is neither a comment to correct nor an approval to withdraw.
+    tracked = gate["comment_id"] or gate["approved"]
+    if not gate["eligible"] and not tracked:
         return 0
-    if failed and not gate["comment_id"]:
+    if failed and not tracked:
         return 1
 
     # A newer push has its own run; do not let this one overwrite it with a stale verdict.
