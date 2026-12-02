@@ -1,7 +1,9 @@
 name: PR Risk
 
-# Shadow-mode risk check for small pull requests. Comments whether the PR would have been
-# auto-approved and why; it never approves, so a human review is still what merges a PR.
+# Risk check for small pull requests. Comments whether the PR would be auto-approved and why.
+# By default it never approves, so a human review is still what merges a PR. With `approve: true`
+# it approves the head commit when the verdict qualifies, and dismisses its own approval of an
+# earlier commit when a later push no longer qualifies.
 #
 # A PR is skipped, with no comment, when it is a draft, comes from a fork, was opened by someone
 # without write access (bots included), changes more than 50 lines, or touches a deny-listed
@@ -30,6 +32,11 @@ on:
         type: string
         required: false
         default: main
+      approve:
+        description: Approve PRs the classifier rates zero or low risk, instead of only commenting
+        type: boolean
+        required: false
+        default: false
       model:
         description: Pi model as provider/id. Defaults to the PI_PREFERRED_MODEL variable.
         type: string
@@ -150,7 +157,7 @@ jobs:
 
       - name: Generate app token
         id: app-token
-        if: ${{ !cancelled() && (steps.gather.outputs.eligible == 'true' || steps.gather.outputs.commented == 'true') }}
+        if: ${{ !cancelled() && (steps.gather.outputs.eligible == 'true' || steps.gather.outputs.commented == 'true' || steps.gather.outputs.approved == 'true') }}
         # Pinned to a commit because this step is handed the app's private key. d72941d is v1.12.0.
         uses: actions/create-github-app-token@v1.12.0
         with:
@@ -165,4 +172,5 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          APPROVE: ${{ inputs.approve }}
         run: python3 /tmp/pr_risk.py comment --repo "$REPO" --number "$NUMBER" --dir "$WORKDIR"

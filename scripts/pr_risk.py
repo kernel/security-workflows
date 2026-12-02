@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Shadow-mode risk classifier for small pull requests, run by pr-risk.yml.
+"""Risk classifier for small pull requests, run by pr-risk.yml.
 
 `gather` decides whether a PR is eligible and builds the model input using a read-only token.
 `verdict` turns pi's JSON event stream into result.json, the verdict envelope `comment` reads.
 `comment` turns the model's verdict into one sticky PR comment using the kernel-internal token.
-Nothing here approves anything: the comment only records whether the PR would have been
-auto-approved, so the call can be checked against what reviewers actually did.
+In shadow mode the comment only records whether the PR would have been auto-approved, so the
+call can be checked against what reviewers actually did. With APPROVE=true, `comment` also
+approves the head commit when it qualifies and dismisses its own earlier approvals otherwise.
 
 Needs only the standard library and the runner's `gh`.
 """
@@ -38,6 +39,7 @@ MAX_LINE_CHARS = 200
 PAIR_EDGE_CHARS = 80
 
 MARKER = "<!-- pr-risk-classifier -->"
+APPROVAL_MARKER = "<!-- pr-risk-approval -->"
 DATA_RE = re.compile(r"<!-- pr-risk:v1 (\{.*?\}) -->", re.S)
 
 # Paths that make a PR ineligible before any model call. Callers add repo-specific patterns
@@ -158,6 +160,17 @@ class GitHub:
     def update_comment(self, comment_id: int, body: str) -> None:
         self.api("-X", "PATCH", f"/repos/{self.repo}/issues/comments/{comment_id}", body={"body": body})
 
+    def reviews(self, number: int) -> list[dict[str, Any]]:
+        return self.paginate(f"/repos/{self.repo}/pulls/{number}/reviews?per_page=100")
+
+    def approve(self, number: int, sha: str, body: str) -> None:
+        self.api("-X", "POST", f"/repos/{self.repo}/pulls/{number}/reviews",
+                 body={"commit_id": sha, "event": "APPROVE", "body": body})
+
+    def dismiss_review(self, number: int, review_id: int, message: str) -> None:
+        self.api("-X", "PUT", f"/repos/{self.repo}/pulls/{number}/reviews/{review_id}/dismissals",
+                 body={"message": message, "event": "DISMISS"})
+
 
 def glob_to_regex(pattern: str) -> re.Pattern[str]:
     out = ""
@@ -209,6 +222,11 @@ def ineligible_reason(pr: dict[str, Any], files: list[dict[str, Any]], patterns:
                 if regex.match(path):
                     return f"`{path}` is on the deny list (`{pattern}`)"
     return None
+
+
+def bot_approvals(reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [r for r in reviews if r["user"]["type"] == "Bot" and r["state"] == "APPROVED"
+            and (r.get("body") or "").startswith(APPROVAL_MARKER)]
 
 
 def find_comment(comments: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -423,6 +441,8 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
     pr = gh.pull(number)
     files = gh.files(number)
     existing = find_comment(gh.comments(number))
+    # Checked apart from the comment, which someone may have deleted while the approval stands.
+    approved = bool(bot_approvals(gh.reviews(number)))
     reason = ineligible_reason(pr, files, deny_patterns(extra_deny), gh.permission(pr["user"]["login"]))
     synthesized = {}
     if reason is None:
@@ -462,10 +482,12 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
         "changed_lines": pr["additions"] + pr["deletions"],
         "comment_id": existing["id"] if existing else None,
         "previous": previous_data(existing["body"]) if existing else None,
+        "approved": approved,
     }
     (out / "gate.json").write_text(json.dumps(gate, indent=2))
     write_output("eligible", "true" if reason is None else "false")
     write_output("commented", "true" if existing else "false")
+    write_output("approved", "true" if approved else "false")
     print(f"eligible={reason is None} reason={reason} existing_comment={bool(existing)}")
     return gate
 
@@ -549,11 +571,13 @@ def clip_words(text: str, limit: int) -> str:
     return " ".join(words[:limit]) + "…"
 
 
-def render(gate: dict[str, Any], verdict: dict[str, Any] | None, run_url: str, now: str) -> str:
+def render(gate: dict[str, Any], verdict: dict[str, Any] | None, run_url: str, now: str,
+           approving: bool = False) -> str:
     sha = gate["sha"][:7]
+    label = "Auto-approved" if approving else "Would auto-approve"
     if not gate["eligible"]:
         approve = False
-        headline = f"**Would auto-approve: no** · `{sha}`"
+        headline = f"**{label}: no** · `{sha}`"
         detail = f"Not eligible: {gate['reason']}."
     elif verdict is None:
         approve = None
@@ -561,7 +585,7 @@ def render(gate: dict[str, Any], verdict: dict[str, Any] | None, run_url: str, n
         detail = f"The classifier failed on this commit. [Run]({run_url})."
     else:
         approve = would_approve(verdict)
-        headline = f"**Would auto-approve: {'yes' if approve else 'no'}** · {verdict['tier']} risk · `{sha}`"
+        headline = f"**{label}: {'yes' if approve else 'no'}** · {verdict['tier']} risk · `{sha}`"
         detail = clip_words(verdict["reason"], MAX_REASON_WORDS)
         if verdict["deny"] and not detail.lower().startswith("denied"):
             detail = f"Denied: {detail}"
@@ -573,6 +597,7 @@ def render(gate: dict[str, Any], verdict: dict[str, Any] | None, run_url: str, n
         "would_approve": approve,
         "changed_lines": gate["changed_lines"],
         "ineligible_reason": gate["reason"],
+        "mode": "approve" if approving else "shadow",
     }
     if verdict is not None:
         entry.update({k: verdict[k] for k in ("tier", "deny", "category", "confidence", "reason")})
@@ -582,6 +607,11 @@ def render(gate: dict[str, Any], verdict: dict[str, Any] | None, run_url: str, n
         history = (history + [{k: previous.get(k) for k in ("sha", "would_approve", "tier", "eligible")}])[-MAX_HISTORY:]
     entry["history"] = history
     data = json.dumps(entry, separators=(",", ":")).replace(">", "\\u003e")
+    if approving:
+        footer = ("A yes approves only this commit; each push is checked again. "
+                  if approve else "A human review is required. ")
+    else:
+        footer = "Shadow mode: nothing is auto-approved and a human review is still required. "
 
     return "\n".join([
         MARKER,
@@ -589,13 +619,31 @@ def render(gate: dict[str, Any], verdict: dict[str, Any] | None, run_url: str, n
         "",
         detail,
         "",
-        "<sub>Shadow mode: nothing is auto-approved and a human review is still required. "
-        "React 👍 or 👎 if this call looks right or wrong.</sub>",
+        f"<sub>{footer}React 👍 or 👎 if this call looks right or wrong.</sub>",
         f"<!-- pr-risk:v1 {data} -->",
     ])
 
 
-def comment(gh: GitHub, number: int, workdir: Path, run_url: str) -> int:
+def sync_approval(gh: GitHub, number: int, sha: str, approve: bool, run_url: str) -> None:
+    """Leave this check's approval on `sha` only, and only when `approve` is set.
+
+    The org ruleset keeps approvals across pushes, so an approval this check gave an earlier
+    commit is dismissed here rather than left for GitHub to drop.
+    """
+    ours = bot_approvals(gh.reviews(number))
+    if approve and not any(r["commit_id"] == sha for r in ours):
+        gh.approve(number, sha, f"{APPROVAL_MARKER}\nLow risk per the [PR risk check]({run_url}).")
+        if gh.pull(number)["head"]["sha"] != sha:
+            # A push landed while approving. Withdraw this commit's approval and leave the new
+            # head, and any approval its own run gives, to that run.
+            ours = [r for r in bot_approvals(gh.reviews(number)) if r["commit_id"] == sha]
+            approve = False
+    for r in ours:
+        if not approve or r["commit_id"] != sha:
+            gh.dismiss_review(number, r["id"], "The PR risk check no longer approves the head commit.")
+
+
+def comment(gh: GitHub, number: int, workdir: Path, run_url: str, approving: bool = False) -> int:
     gate = json.loads((workdir / "gate.json").read_text())
     verdict = None
     failed = False
@@ -605,9 +653,11 @@ def comment(gh: GitHub, number: int, workdir: Path, run_url: str) -> int:
         except (OSError, ValueError) as err:
             print(f"::error::{err}")
             failed = True
-    if not gate["eligible"] and not gate["comment_id"]:
+    # Stay silent only when there is neither a comment to correct nor an approval to withdraw.
+    tracked = gate["comment_id"] or gate["approved"]
+    if not gate["eligible"] and not tracked:
         return 0
-    if failed and not gate["comment_id"]:
+    if failed and not tracked:
         return 1
 
     # A newer push has its own run; do not let this one overwrite it with a stale verdict.
@@ -616,11 +666,14 @@ def comment(gh: GitHub, number: int, workdir: Path, run_url: str) -> int:
         return 0
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    body = render(gate, verdict, run_url, now)
+    body = render(gate, verdict, run_url, now, approving)
     if gate["comment_id"]:
         gh.update_comment(gate["comment_id"], body)
     else:
         gh.create_comment(number, body)
+    # Runs in shadow mode too, so turning approvals off withdraws any still standing.
+    sync_approval(gh, number, gate["sha"], approving and verdict is not None and would_approve(verdict),
+                  run_url)
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -652,7 +705,8 @@ def main() -> int:
     if args.cmd == "gather":
         gather(gh, args.number, os.environ.get("DENY_PATHS", ""), args.dir)
         return 0
-    return comment(gh, args.number, args.dir, os.environ.get("RUN_URL", ""))
+    return comment(gh, args.number, args.dir, os.environ.get("RUN_URL", ""),
+                   os.environ.get("APPROVE") == "true")
 
 
 if __name__ == "__main__":

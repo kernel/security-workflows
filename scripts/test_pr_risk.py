@@ -67,8 +67,11 @@ def file(name="posthog/flags/prod.yaml", patch=PATCH, **extra):
 
 class FakeGitHub:
     def __init__(self, pull, files, comments=(), contents=None, head_after=None, permission="write",
-                 merge_base="base000"):
+                 merge_base="base000", reviews=()):
         self._pull = pull
+        self._reviews = list(reviews)
+        self.approved = []
+        self.dismissed = []
         self._files = list(files)
         self._comments = list(comments)
         self._contents = contents or {}
@@ -108,6 +111,20 @@ class FakeGitHub:
     def update_comment(self, comment_id, body):
         self.updated.append((comment_id, body))
 
+    def reviews(self, number):
+        return [r for r in self._reviews if r["id"] not in self.dismissed]
+
+    def approve(self, number, sha, body):
+        self.approved.append(sha)
+        self._reviews.append(review(sha, id=1000 + len(self._reviews), body=body))
+
+    def dismiss_review(self, number, review_id, message):
+        self.dismissed.append(review_id)
+
+
+def review(sha, id=1, body=pr_risk.APPROVAL_MARKER + "\nLow risk.", user_type="Bot", state="APPROVED"):
+    return {"id": id, "commit_id": sha, "body": body, "state": state, "user": {"type": user_type}}
+
 
 def visible_words(body):
     text = re.sub(r"<!--.*?-->", "", body, flags=re.S)
@@ -140,13 +157,13 @@ def pi_events(text=None, stop="stop", error=None):
 
 
 class PRRiskTests(unittest.TestCase):
-    def run_pr(self, gh, verdict=VERDICT, result=None, extra_deny=""):
+    def run_pr(self, gh, verdict=VERDICT, result=None, extra_deny="", approving=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             gate = pr_risk.gather(gh, 7, extra_deny, work)
             if gate["eligible"]:
                 (work / "result.json").write_text(json.dumps(result or {"is_error": False, "structured_output": verdict}))
-            code = pr_risk.comment(gh, 7, work, "https://example.com/run")
+            code = pr_risk.comment(gh, 7, work, "https://example.com/run", approving)
             model_input = (work / "input.md").read_text() if (work / "input.md").exists() else None
             return gate, code, model_input
 
@@ -414,6 +431,83 @@ class PRRiskTests(unittest.TestCase):
         self.assertFalse(data["eligible"])
         self.assertEqual(data["history"], [{"sha": "sha-one", "would_approve": True, "tier": "low", "eligible": True}])
 
+    def test_approves_qualifying_head_commit(self):
+        gh = FakeGitHub(pr(), [file()])
+        _, code, _ = self.run_pr(gh, approving=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(gh.approved, ["abc1234def"])
+        self.assertIn("**Auto-approved: yes** · low risk · `abc1234`", gh.created[0])
+        self.assertEqual(pr_risk.previous_data(gh.created[0])["mode"], "approve")
+
+        # A rerun on the same commit does not stack a second approval.
+        existing = {"id": 3, "user": {"type": "Bot"}, "body": gh.created[0]}
+        gh = FakeGitHub(pr(), [file()], comments=[existing], reviews=[review("abc1234def")])
+        self.run_pr(gh, approving=True)
+        self.assertEqual((gh.approved, gh.dismissed), ([], []))
+
+    def test_new_qualifying_push_moves_the_approval(self):
+        existing = {"id": 3, "user": {"type": "Bot"}, "body": pr_risk.MARKER}
+        gh = FakeGitHub(pr(), [file()], comments=[existing], reviews=[review("old-sha", id=8)])
+        self.run_pr(gh, approving=True)
+        self.assertEqual(gh.approved, ["abc1234def"])
+        self.assertEqual(gh.dismissed, [8])
+
+    def test_push_that_no_longer_qualifies_dismisses_the_approval(self):
+        existing = {"id": 3, "user": {"type": "Bot"}, "body": pr_risk.MARKER}
+        cases = {
+            "medium": (pr(), {"verdict": {**VERDICT, "tier": "medium"}}),
+            "deny": (pr(), {"verdict": {**VERDICT, "deny": True}}),
+            "low confidence": (pr(), {"verdict": {**VERDICT, "confidence": "low"}}),
+            "ineligible": (pr(additions=80), {}),
+            "classifier failure": (pr(), {"result": {"is_error": True, "result": "overloaded"}}),
+        }
+        for name, (pull, kwargs) in cases.items():
+            with self.subTest(name):
+                gh = FakeGitHub(pull, [file()], comments=[existing], reviews=[review("old-sha", id=8)])
+                self.run_pr(gh, approving=True, **kwargs)
+                self.assertEqual(gh.approved, [])
+                self.assertEqual(gh.dismissed, [8])
+                self.assertNotIn(": yes**", gh.updated[0][1])
+
+    def test_approval_without_a_comment_is_still_withdrawn(self):
+        # Someone deleted the sticky comment, then pushed a change that no longer qualifies.
+        cases = {
+            "ineligible": (pr(additions=80), {}, 0),
+            "classifier failure": (pr(), {"result": {"is_error": True, "result": "overloaded"}}, 1),
+        }
+        for name, (pull, kwargs, expected_code) in cases.items():
+            with self.subTest(name):
+                gh = FakeGitHub(pull, [file()], reviews=[review("old-sha", id=8)])
+                gate, code, _ = self.run_pr(gh, approving=True, **kwargs)
+                self.assertTrue(gate["approved"])
+                self.assertEqual(code, expected_code)
+                self.assertEqual(gh.dismissed, [8])
+                self.assertEqual(len(gh.created), 1)
+
+    def test_withdraws_approval_when_head_moves_while_approving(self):
+        gh = FakeGitHub(pr(), [file()], reviews=[review("newer", id=9)])
+        gh.pull_reads = -1  # The head moves after the comment step's own check.
+        gh.head_after = "newer"
+        self.run_pr(gh, approving=True)
+        self.assertEqual(gh.approved, ["abc1234def"])
+        self.assertEqual(gh.dismissed, [1001])
+
+    def test_only_its_own_approvals_are_dismissed(self):
+        others = [review("old-sha", id=1, user_type="User"),
+                  review("old-sha", id=2, body="LGTM"),
+                  review("old-sha", id=3, state="COMMENTED")]
+        gh = FakeGitHub(pr(), [file()], reviews=others)
+        self.run_pr(gh, verdict={**VERDICT, "tier": "medium"}, approving=True)
+        self.assertEqual(gh.dismissed, [])
+
+    def test_shadow_mode_never_approves_and_withdraws_earlier_approvals(self):
+        gh = FakeGitHub(pr(), [file()], reviews=[review("old-sha", id=8)])
+        self.run_pr(gh)
+        self.assertEqual(gh.approved, [])
+        self.assertEqual(gh.dismissed, [8])
+        self.assertIn("**Would auto-approve: yes**", gh.created[0])
+        self.assertIn("Shadow mode", gh.created[0])
+
     def test_ignores_marker_comments_from_people(self):
         fake = {"id": 5, "user": {"type": "User"}, "body": pr_risk.MARKER + "\n**Would auto-approve: yes**"}
         gh = FakeGitHub(pr(), [file()], comments=[fake])
@@ -493,6 +587,8 @@ class PRRiskTests(unittest.TestCase):
                 self.assertIsNone(gh.file_at("missing.yaml", "abc"))
                 gh.update_comment(9, "hello")
                 self.assertEqual(gh.permission("kernel-internal[bot]"), "none")
+                gh.approve(7, "abc", "ok")
+                gh.dismiss_review(7, 5, "stale")
             calls = json.loads((root / "log.json").read_text())
         self.assertEqual(calls[0]["args"], ["api", "--paginate", "--slurp", "/repos/kernel/infra/issues/7/comments?per_page=100"])
         self.assertIn("/repos/kernel/infra/contents/dir/a%20b.yaml?ref=abc", calls[1]["args"])
@@ -500,6 +596,10 @@ class PRRiskTests(unittest.TestCase):
         self.assertEqual(calls[3]["args"][:4], ["api", "-X", "PATCH", "/repos/kernel/infra/issues/comments/9"])
         self.assertEqual(json.loads(calls[3]["stdin"]), {"body": "hello"})
         self.assertEqual(calls[4]["args"], ["api", "/repos/kernel/infra/collaborators/kernel-internal%5Bbot%5D/permission"])
+        self.assertEqual(calls[5]["args"][:4], ["api", "-X", "POST", "/repos/kernel/infra/pulls/7/reviews"])
+        self.assertEqual(json.loads(calls[5]["stdin"]), {"commit_id": "abc", "event": "APPROVE", "body": "ok"})
+        self.assertEqual(calls[6]["args"][:4], ["api", "-X", "PUT", "/repos/kernel/infra/pulls/7/reviews/5/dismissals"])
+        self.assertEqual(json.loads(calls[6]["stdin"]), {"message": "stale", "event": "DISMISS"})
 
     def test_file_at_treats_binary_content_as_missing(self):
         # Git calls content with NUL bytes binary — UTF-16 included — and renders no patch for
@@ -590,9 +690,12 @@ class PRRiskTests(unittest.TestCase):
                  "Generate app token"]
         self.assertEqual(order, sorted(order, key=names.index))
         self.assertEqual(steps["Generate app token"]["with"]["permission-pull-requests"], "write")
+        self.assertEqual(steps["Comment"]["env"]["APPROVE"], "${{ inputs.approve }}")
+        self.assertIn("steps.gather.outputs.approved == 'true'", steps["Generate app token"]["if"])
         self.assertEqual(steps["Gather"]["env"]["GH_TOKEN"], "${{ github.token }}")
         triggers = workflow[True]["workflow_call"]
         self.assertEqual(triggers["inputs"]["model"]["default"], "${{ vars.PI_PREFERRED_MODEL }}")
+        self.assertIs(triggers["inputs"]["approve"]["default"], False)
         self.assertEqual(set(triggers["secrets"]),
                          {"ADMIN_APP_ID", "ADMIN_APP_PRIVATE_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"})
         self.assertFalse(triggers["secrets"]["ANTHROPIC_API_KEY"]["required"])
