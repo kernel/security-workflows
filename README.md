@@ -181,7 +181,7 @@ that the background loop keeps fresh. Read it before each request rather than on
 
 ## Enrollment
 
-Enroll repositories that process, store, transmit, or can materially affect production customer data or production operations. Examples include application services, data pipelines, infrastructure-as-code, deployment tooling, internal admin tools, and customer-facing dashboards.
+Enroll repositories that process, store, transmit, or can materially affect production customer data or production operations. Examples include application services, data pipelines, infrastructure-as-code, deployment tooling, internal admin tools, and customer-facing dashboards. The full list of enrolled repositories and the per-repo enrollment checklist live in [docs/enrolled-repos.md](docs/enrolled-repos.md).
 
 Enrollment supports these controls:
 
