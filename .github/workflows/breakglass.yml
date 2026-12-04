@@ -1,0 +1,25 @@
+# Copy this to .github/workflows/breakglass.yml in each in-scope repo. It is the whole per-repo
+# install -- the mechanism lives in kernel/security-workflows and is shared, so this file should never grow
+# logic. If you find yourself editing anything below except by copying it verbatim, the change
+# belongs in kernel/security-workflows/.github/workflows/breakglass-merge.yml.
+#
+# The org-level BREAKGLASS_APP_ID and BREAKGLASS_APP_PRIVATE_KEY secrets must be shared with
+# this repo. See kernel/infra docs/breakglass.md.
+
+name: Breakglass
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/breakglass')
+    uses: kernel/security-workflows/.github/workflows/breakglass-merge.yml@main
+    # Named rather than `secrets: inherit`: this calls a workflow in another repository, and
+    # inherit would hand it every secret this repo holds.
+    secrets:
+      BREAKGLASS_APP_ID: ${{ secrets.BREAKGLASS_APP_ID }}
+      BREAKGLASS_APP_PRIVATE_KEY: ${{ secrets.BREAKGLASS_APP_PRIVATE_KEY }}

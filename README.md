@@ -2,6 +2,10 @@
 
 Reusable GitHub Actions workflows for vulnerability scanning and remediation across the Kernel org.
 
+This repository is public on purpose — public repos cannot call reusable workflows from
+internal or private repositories. See [repo-visibility.md](repo-visibility.md) before
+changing its visibility.
+
 ## Workflows
 
 ### `breakglass-merge.yml`
