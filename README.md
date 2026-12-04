@@ -181,7 +181,7 @@ that the background loop keeps fresh. Read it before each request rather than on
 
 ## Enrollment
 
-Enroll repositories that process, store, transmit, or can materially affect production customer data or production operations. Examples include application services, data pipelines, infrastructure-as-code, deployment tooling, internal admin tools, and customer-facing dashboards.
+Enroll repositories that process, store, transmit, or can materially affect production customer data or production operations. Examples include application services, data pipelines, infrastructure-as-code, deployment tooling, internal admin tools, and customer-facing dashboards. The per-repo enrollment checklist lives in [docs/enrolled-repos.md](docs/enrolled-repos.md); the inventory of enrolled repositories lives in [kernel/internal `eng/security-enrolled-repos.md`](https://github.com/kernel/internal/blob/main/eng/security-enrolled-repos.md), since most entries are private repos.
 
 Enrollment supports these controls:
 
@@ -212,8 +212,7 @@ projectIgnorePaths:
 
 Consumer repos need these secrets (set at org or repo level):
 
-- `CURSOR_API_KEY` — for the other fix/remediation agents (Cursor)
-- `ADMIN_APP_ID` + `ADMIN_APP_PRIVATE_KEY` — GitHub App for write access
+- `ADMIN_APP_ID` + `ADMIN_APP_PRIVATE_KEY` — GitHub App for write access (the vuln-remediation and breakglass callers)
 - `SOCKET_API_TOKEN` — Socket.dev API token
 
 ## Required variables
@@ -226,4 +225,3 @@ Consumer repos need these variables (set at org or repo level):
 - `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID`,
   `OPENAI_IDENTITY_PROVIDER_ID`, `OPENAI_SERVICE_ACCOUNT_ID`, `OPENAI_WIF_AUDIENCE` — workload
   identity federation for the `llm-credentials` action, set at the org level
-- `CURSOR_PREFERRED_MODEL` — model for the other Cursor agent invocations
