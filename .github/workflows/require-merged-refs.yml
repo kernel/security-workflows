@@ -1,0 +1,62 @@
+name: Require merged refs
+
+# Fails unless every given git ref is a commit on its repository's default branch. A deploy
+# workflow calls this before touching production, so a dispatch with a branch as the source ref
+# cannot run code that never went through review. The check is a compare against the default
+# branch: a ref that is "behind" or "identical" is on it, one that is "ahead" or "diverged" is
+# not. The caller's own workflow file is what runs here, not anything checked out from the ref,
+# so the ref being a branch of the caller's repository changes nothing about the check.
+#
+# Callers pass a JSON array, for example:
+#   refs: '[{"repository": "kernel/hypeman", "ref": "${{ inputs.ref }}"}]'
+# An empty ref is skipped, for callers where the ref is optional.
+
+on:
+  workflow_call:
+    inputs:
+      refs:
+        description: JSON array of objects with "repository" (owner/name) and "ref"
+        type: string
+        required: true
+      enforce:
+        description: Whether to fail on a ref that is not on the default branch
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check each ref is on its default branch
+        env:
+          REFS: ${{ inputs.refs }}
+          ENFORCE: ${{ inputs.enforce }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for entry in $(echo "$REFS" | jq -c '.[]'); do
+            repository="$(echo "$entry" | jq -r .repository)"
+            ref="$(echo "$entry" | jq -r .ref)"
+            if [ -z "$ref" ]; then
+              echo "$repository: no ref given, nothing to check"
+              continue
+            fi
+            default_branch="$(gh api "repos/$repository" --jq .default_branch)"
+            sha="$(gh api "repos/$repository/commits/$ref" --jq .sha)"
+            status="$(gh api "repos/$repository/compare/$default_branch...$sha" --jq .status)"
+            case "$status" in
+              behind | identical) echo "$repository: $ref is on $default_branch ($sha)" ;;
+              *)
+                echo "::error::$repository: $ref ($sha) is not on $default_branch (compare says $status). Production deploys take only commits that are on the default branch."
+                failed=1
+                ;;
+            esac
+          done
+          if [ "$failed" = 1 ] && [ "$ENFORCE" = "true" ]; then
+            exit 1
+          fi
