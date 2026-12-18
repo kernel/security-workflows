@@ -9,6 +9,7 @@ workflows:
         - 'actions/checkout@v4.4.0'
     '.github/workflows/breakglass-merge.yml':
         - 'actions/create-github-app-token@v1.12.0'
+        - 'tailscale/github-action@v4.4.0'
     '.github/workflows/breakglass-tests.yml':
         - 'actions/checkout@v4.2.2'
     '.github/workflows/breakglass.yml': []
