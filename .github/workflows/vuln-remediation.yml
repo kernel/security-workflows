@@ -33,20 +33,29 @@ on:
         type: number
         required: false
         default: 1
+      admin-app-client-id:
+        description: >
+          Client ID of the admin GitHub App. Defaults to the ADMIN_APP_CLIENT_ID organization
+          variable; pass it when the caller sets that variable somewhere else.
+        type: string
+        required: false
+        default: ${{ vars.ADMIN_APP_CLIENT_ID }}
 
 permissions:
   contents: read
 
 jobs:
   scan:
+    permissions:
+      contents: read
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - name: Generate app token
         id: app-token
-        uses: actions/create-github-app-token@v1.12.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ inputs.admin-app-client-id }}
 
       - name: Checkout repository
         uses: actions/checkout@v4.4.0
@@ -193,6 +202,9 @@ jobs:
 
   # Runs Socket's fix with Socket and a read-only GitHub token. Never runs the agent.
   fix:
+    permissions:
+      contents: read
+      id-token: write
     needs: triage
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -242,10 +254,9 @@ jobs:
       - name: Generate private module read token
         id: read-token
         if: steps.check.outputs.skip != 'true'
-        uses: actions/create-github-app-token@v1.12.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ inputs.admin-app-client-id }}
           permission-contents: read
 
       - name: Setup Go
@@ -638,6 +649,9 @@ jobs:
 
   # Publishes the validated patch. Never runs repository code, package managers, or the agent.
   pr:
+    permissions:
+      contents: read
+      id-token: write
     needs: [triage, fix, verify]
     if: >-
       !cancelled() && needs.verify.result == 'success' &&
@@ -699,10 +713,9 @@ jobs:
 
       - name: Generate app token
         id: app-token
-        uses: actions/create-github-app-token@v1.12.0
+        uses: actions/create-github-app-token@v3.5.0
         with:
-          app-id: ${{ secrets.ADMIN_APP_ID }}
-          private-key: ${{ secrets.ADMIN_APP_PRIVATE_KEY }}
+          client-id: ${{ inputs.admin-app-client-id }}
           permission-contents: write
           permission-pull-requests: write
 
