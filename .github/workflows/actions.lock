@@ -157,3 +157,8 @@ dependencies:
         commit: 'sha1-0c5077e51419868618aeaa5fe8019c62421857d6'
         owner_id: 108928776
         repo_id: 512644635
+    'tailscale/github-action@v4.4.0':
+        ref: 'v4.4.0'
+        commit: 'sha1-064b10558093f38325e838ddea35486bdc6b1d5c'
+        owner_id: 48932923
+        repo_id: 360548653
