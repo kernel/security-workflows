@@ -134,7 +134,7 @@ class ContainerRemediationTests(unittest.TestCase):
     def test_publish_never_runs_the_agent_or_repository_code(self):
         publish = self.jobs["publish"]
         self.assertEqual(publish["needs"], "fix")
-        self.assertEqual(publish["permissions"], {"contents": "read"})
+        self.assertEqual(publish["permissions"], {"contents": "read", "id-token": "write"})
         runs = "".join(s.get("run", "") for s in publish["steps"])
         self.assertNotRegex(runs, r"(?m)^\s*(go|pi|npm|npx|node|make|bash -c)\b")
         dump = yaml.safe_dump(publish)
