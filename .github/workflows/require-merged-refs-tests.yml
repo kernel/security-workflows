@@ -1,0 +1,27 @@
+name: Require Merged Refs Tests
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/require-merged-refs.yml
+      - .github/workflows/require-merged-refs-tests.yml
+      - scripts/test_require_merged_refs.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/require-merged-refs.yml
+      - .github/workflows/require-merged-refs-tests.yml
+      - scripts/test_require_merged_refs.py
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - run: |
+          python3 -m venv /tmp/require-merged-refs-tests
+          /tmp/require-merged-refs-tests/bin/pip install PyYAML==6.0.3
+          /tmp/require-merged-refs-tests/bin/python -m unittest discover -s scripts -p test_require_merged_refs.py
