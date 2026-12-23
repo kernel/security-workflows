@@ -86,6 +86,13 @@ deny-listed path. The defaults live in `scripts/pr_risk.py`, and callers can add
 through `deny-paths`. A model run through pi classifies everything else and can deny a PR on its
 own judgment. The comment stores its verdict in a hidden `pr-risk:v1` JSON marker for later analysis.
 
+For `kernel/infra` PRs to `main`, a billing flag can qualify when the only change adds an exact
+match for one verified staging test org to an existing Boolean flag with a disabled fallback.
+The workflow compares the full staging config at the merge base and PR head and verifies that
+all other config is unchanged. Repository admins maintain the whitespace-separated org IDs in
+the `PR_RISK_STAGING_TEST_ORG_IDS` Actions variable after verifying they are staging test orgs.
+With no verified match, the billing deny applies.
+
 ```yaml
 # In your repo's .github/workflows/pr-risk.yml
 name: PR Risk

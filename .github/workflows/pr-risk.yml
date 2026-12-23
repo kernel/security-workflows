@@ -88,6 +88,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DENY_PATHS: ${{ inputs.deny-paths }}
+          STAGING_TEST_ORG_IDS: ${{ vars.PR_RISK_STAGING_TEST_ORG_IDS }}
         run: python3 /tmp/pr_risk.py gather --repo "$REPO" --number "$NUMBER" --dir "$WORKDIR"
 
       - name: Setup Node
@@ -136,8 +137,12 @@ jobs:
           MODEL: ${{ inputs.model }}
           PI_SKIP_VERSION_CHECK: '1'
           PI_TELEMETRY: '0'
+          STAGING_TARGET_VERIFIED: ${{ steps.gather.outputs.staging_target_verified }}
         run: |
           set -euo pipefail
+          if [[ "$STAGING_TARGET_VERIFIED" == true ]]; then
+            printf '\nWorkflow verification: the staging test-org targeting requirements passed for this PR.\n' >> /tmp/pr-risk-prompt.md
+          fi
           # An empty directory, and no context files or project settings, so nothing but the
           # prompt and the PR data reaches the model.
           mkdir -p "$WORKDIR/cwd" && cd "$WORKDIR/cwd"
