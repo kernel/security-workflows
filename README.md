@@ -223,7 +223,8 @@ projectIgnorePaths:
 
 Consumer repos need these secrets (set at org or repo level):
 
-- `ADMIN_APP_ID` + `ADMIN_APP_PRIVATE_KEY` — GitHub App for write access (the vuln-remediation and breakglass callers)
+- `ADMIN_APP_CLIENT_ID` (variable) — client ID of the admin GitHub App. The vuln-remediation and container-remediation callers mint app tokens by exchanging the job's OIDC token, so the org app needs a workload federation policy for every caller workflow (repo, workflow file, branch and events); see the GitHub docs on workload federation for GitHub Apps.
+- `ADMIN_APP_ID` + `ADMIN_APP_PRIVATE_KEY` — still used by the pr-risk caller (its runs come from `refs/pull/N/merge`, which a federation policy cannot match in the public preview) and by the breakglass caller's own app.
 - `SOCKET_API_TOKEN` — Socket.dev API token
 
 ## Required variables

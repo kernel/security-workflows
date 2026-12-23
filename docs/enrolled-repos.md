@@ -48,8 +48,10 @@ In order:
    the repo root (`version: 2`, plus `projectIgnorePaths` for test fixtures
    where needed).
 4. **Confirm the org-level secrets and variables** are available to the
-   repo: `SOCKET_API_TOKEN`, `ADMIN_APP_ID`,
-   `ADMIN_APP_PRIVATE_KEY`, and the `PI_PREFERRED_MODEL` variable with its
+   repo: `SOCKET_API_TOKEN`, the `ADMIN_APP_CLIENT_ID` variable, the
+   workload federation policy on the admin GitHub App for this repo's
+   `vuln-remediation.yml` (branch `main`, events `schedule` and
+   `workflow_dispatch`), and the `PI_PREFERRED_MODEL` variable with its
    federation IDs (see the README's [Required
    variables](../README.md#required-variables)). The callers use
    `secrets: inherit`, which resolves against the secrets' repository

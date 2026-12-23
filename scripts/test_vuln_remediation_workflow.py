@@ -114,9 +114,11 @@ class WorkflowCredentialBoundary(unittest.TestCase):
 
     def test_default_token_is_read_only(self):
         self.assertEqual(yaml.safe_load(WORKFLOW_PATH.read_text())["permissions"], {"contents": "read"})
-        # Only the agent job adds anything: an OIDC token for the llm-credentials action.
+        # Only the jobs that mint an app token from the job's OIDC token, or an OIDC token for
+        # the llm-credentials action, add anything.
+        token_jobs = {"scan", "fix", "pr", "agent"}
         for name, job in JOBS.items():
-            if name == "agent":
+            if name in token_jobs:
                 self.assertEqual(job["permissions"], {"contents": "read", "id-token": "write"})
             else:
                 self.assertNotIn("permissions", job)
@@ -168,9 +170,9 @@ class WorkflowCredentialBoundary(unittest.TestCase):
         self.assertIn("cache/download/github.com/kernel", step("agent", "Restore private Go modules")["run"])
 
     def test_credentialed_jobs_never_run_the_agent(self):
-        self.assertEqual(secrets_of(JOBS["fix"]), {"ADMIN_APP_ID", "ADMIN_APP_PRIVATE_KEY", "SOCKET_API_TOKEN"})
+        self.assertEqual(secrets_of(JOBS["fix"]), {"SOCKET_API_TOKEN"})
         self.assertEqual(secrets_of(JOBS["verify"]), {"SOCKET_API_TOKEN"})
-        self.assertEqual(secrets_of(JOBS["pr"]), {"ADMIN_APP_ID", "ADMIN_APP_PRIVATE_KEY"})
+        self.assertEqual(secrets_of(JOBS["pr"]), set())
         read_token = step("fix", "Generate private module read token")["with"]
         self.assertEqual({k: v for k, v in read_token.items() if k.startswith("permission-")}, {"permission-contents": "read"})
         self.assertNotIn("owner", read_token)
