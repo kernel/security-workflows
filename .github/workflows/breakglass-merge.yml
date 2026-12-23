@@ -22,6 +22,14 @@ name: Breakglass Merge
 # There is no workflow_dispatch entry point. issue_comment always runs the workflow file from
 # the default branch, so unlike a dispatch there is no way to run a modified copy of this from
 # a branch with the real credential.
+#
+# The App's private key lives in every caller repository, so it is treated as exposable: the
+# GitHub App has an IP allow list holding only the production Tailscale app connectors, and this
+# job joins the tailnet and sends its GitHub API traffic through them. A key lifted out of a
+# repository is useless from anywhere else. The job targets the `breakglass` GitHub environment
+# so the OIDC subject is `repo:<caller>:environment:breakglass`; with that environment's
+# deployment branch policy set to the default branch, a workflow dispatched from any other
+# branch of the caller cannot obtain the tailnet identity. See kernel/infra docs/breakglass.md.
 
 on:
   workflow_call:
@@ -35,12 +43,52 @@ on:
 
 env:
   BREAKGLASS_ORG: kernel
+  # The Tailscale trust credentials `breakglass merge job in kernel/<repo>` in kernel/infra
+  # tailscale/trust-credentials.hujson, one per caller repository. A client ID and audience
+  # identify the credential; they are not secret, and the OIDC subject is what binds it to the
+  # job.
+  BREAKGLASS_TS_CLIENT_ID: FILL_IN_FROM_POLICY_APPLY
+  BREAKGLASS_TS_AUDIENCE: api.tailscale.com/FILL_IN_FROM_POLICY_APPLY
 
 jobs:
   merge:
     runs-on: ubuntu-latest
-    permissions: {}
+    permissions:
+      id-token: write
+    environment: breakglass
     steps:
+      - name: Record direct egress address
+        id: direct-egress
+        run: echo "address=$(curl -4 -fsS --max-time 20 https://ident.me)" >> "$GITHUB_OUTPUT"
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4.4.0
+        with:
+          oauth-client-id: ${{ env.BREAKGLASS_TS_CLIENT_ID }}
+          audience: ${{ env.BREAKGLASS_TS_AUDIENCE }}
+          tags: tag:breakglass
+          # Linux nodes only send traffic through the app connectors with this flag.
+          args: --accept-routes
+
+      - name: Check egress goes through the app connectors
+        env:
+          DIRECT_ADDRESS: ${{ steps.direct-egress.outputs.address }}
+        run: |
+          set -euo pipefail
+          address="$(curl -4 -fsS --max-time 20 https://ident.me)"
+          {
+            echo "### Egress"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Runner | $DIRECT_ADDRESS |"
+            echo "| App connector | $address |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$address" = "$DIRECT_ADDRESS" ]; then
+            echo "The runner is still sending traffic from its own address, not through a Tailscale app connector. The tailnet policy may not yet assign the GitHub API to the connectors; see kernel/infra docs/breakglass.md." > refusal.txt
+            exit 1
+          fi
+
       - name: Generate app token
         id: app-token
         # Locked to a commit in actions.lock: this step is handed the app's private key, so a
