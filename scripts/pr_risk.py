@@ -32,6 +32,25 @@ MAX_CONTEXT_LINES_PER_FILE = 400
 MAX_GUIDANCE_CHARS = 6000
 MAX_REASON_WORDS = 45
 MAX_HISTORY = 20
+
+STAGING_FLAGS_PATH = "posthog/flags/staging.yaml"
+STAGING_BILLING_CATEGORY = "staging-billing-flag"
+STAGING_TEST_ORG_RULE = re.compile(
+    r"^- key: [\w-]+\n"
+    r"  name: [^\n]+\n"
+    r"  active: true\n"
+    r"  rules:\n"
+    r"(?P<rule>    - rollout_percentage: 100\n"
+    r"      match:\n"
+    r"        - property: distinct_id\n"
+    r"          operator: exact\n"
+    r"          value:\n"
+    r"            - (?P<org_id>[a-z0-9]+)(?: +#[^\n]*)?\n"
+    r"          type: person\n)"
+    r"    - rollout_percentage: 0\n(?=\n*(?:- key: |\Z))",
+    re.M,
+)
+
 # One line of diff or context longer than this is cut, keeping the shape of the change
 # readable without feeding the model megabytes of base64 — a canvas replay table line is ~76KB.
 MAX_LINE_CHARS = 200
@@ -436,7 +455,28 @@ def previous_data(body: str) -> dict[str, Any] | None:
         return None
 
 
-def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any]:
+def verified_staging_target(gh: GitHub, pr: dict[str, Any], files: list[dict[str, Any]],
+                            merge_base: str, head: str | None, test_org_ids: set[str]) -> bool:
+    if (not test_org_ids or head is None
+            or pr["base"]["repo"]["full_name"] != "kernel/infra" or pr["base"]["ref"] != "main"
+            or pr.get("changed_files") != 1 or len(files) != 1
+            or files[0]["filename"] != STAGING_FLAGS_PATH or files[0]["status"] != "modified"):
+        return False
+    base = gh.file_at(STAGING_FLAGS_PATH, merge_base)
+    if base is None:
+        return False
+    # Removing the one exact-match rule must reproduce the entire prior config.
+    # Match only the canonical Boolean flag shape with a single disabled fallback.
+    for match in STAGING_TEST_ORG_RULE.finditer(head):
+        if match["org_id"] in test_org_ids:
+            start, end = match.span("rule")
+            if head[:start] + head[end:] == base:
+                return True
+    return False
+
+
+def gather(gh: GitHub, number: int, extra_deny: str, out: Path,
+           staging_test_org_ids: str = "") -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     pr = gh.pull(number)
     files = gh.files(number)
@@ -445,6 +485,7 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
     approved = bool(bot_approvals(gh.reviews(number)))
     reason = ineligible_reason(pr, files, deny_patterns(extra_deny), gh.permission(pr["user"]["login"]))
     synthesized = {}
+    staging_target_verified = False
     if reason is None:
         # Guidance comes from the base branch so the PR under review cannot rewrite it.
         guidance = gh.file_at("AGENTS.md", pr["base"]["sha"])
@@ -473,6 +514,9 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
                 changed += count_changed_lines(patch) - (f["additions"] + f["deletions"])
         if reason is None and changed > MAX_CHANGED_LINES:
             reason = f"{changed} changed lines (limit {MAX_CHANGED_LINES})"
+        if reason is None:
+            staging_target_verified = verified_staging_target(
+                gh, pr, files, base_sha, contents.get(STAGING_FLAGS_PATH), set(staging_test_org_ids.split()))
     if reason is None:
         (out / "input.md").write_text(build_input(pr, files, guidance, contents, synthesized))
     gate = {
@@ -483,11 +527,13 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path) -> dict[str, Any
         "comment_id": existing["id"] if existing else None,
         "previous": previous_data(existing["body"]) if existing else None,
         "approved": approved,
+        "staging_target_verified": staging_target_verified,
     }
     (out / "gate.json").write_text(json.dumps(gate, indent=2))
     write_output("eligible", "true" if reason is None else "false")
     write_output("commented", "true" if existing else "false")
     write_output("approved", "true" if approved else "false")
+    write_output("staging_target_verified", "true" if staging_target_verified else "false")
     print(f"eligible={reason is None} reason={reason} existing_comment={bool(existing)}")
     return gate
 
@@ -653,6 +699,10 @@ def comment(gh: GitHub, number: int, workdir: Path, run_url: str, approving: boo
         except (OSError, ValueError) as err:
             print(f"::error::{err}")
             failed = True
+    if (verdict is not None and verdict["category"] == STAGING_BILLING_CATEGORY
+            and not gate.get("staging_target_verified")):
+        verdict["deny"] = True
+        verdict["reason"] = "The workflow could not verify the staging test-org targeting exception."
     # Stay silent only when there is neither a comment to correct nor an approval to withdraw.
     tracked = gate["comment_id"] or gate["approved"]
     if not gate["eligible"] and not tracked:
@@ -703,7 +753,8 @@ def main() -> int:
         return 0
     gh = GitHub(args.repo)
     if args.cmd == "gather":
-        gather(gh, args.number, os.environ.get("DENY_PATHS", ""), args.dir)
+        gather(gh, args.number, os.environ.get("DENY_PATHS", ""), args.dir,
+               os.environ.get("STAGING_TEST_ORG_IDS", ""))
         return 0
     return comment(gh, args.number, args.dir, os.environ.get("RUN_URL", ""),
                    os.environ.get("APPROVE") == "true")
