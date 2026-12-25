@@ -80,11 +80,13 @@ zero or low risk with at least medium confidence and no deny, and dismisses its 
 an earlier commit when a later push no longer qualifies. The approval counts toward required
 reviews only if the app behind `ADMIN_APP_ID` has write access to the repository.
 
-These PRs are skipped with no comment: drafts, fork PRs, PRs whose author lacks write
-access to the repo (including bots), PRs over 50 changed lines, and PRs that touch a
-deny-listed path. The defaults live in `scripts/pr_risk.py`, and callers can add more
-through `deny-paths`. A model run through pi classifies everything else and can deny a PR on its
-own judgment. The comment stores its verdict in a hidden `pr-risk:v1` JSON marker for later analysis.
+These PRs are skipped with no comment: drafts, fork PRs, and PRs whose author lacks write
+access to the repo (including bots). These are skipped with a comment saying why: PRs over 50
+changed lines outside test files or 1000 in total, PRs that touch a deny-listed path, and PRs
+with a file that has no reviewable text diff. The test file patterns and default deny list live
+in `scripts/pr_risk.py`, and callers can deny more paths through `deny-paths`. A model run
+through pi classifies everything else and can deny a PR on its own judgment. The comment stores
+its verdict in a hidden `pr-risk:v1` JSON marker for later analysis.
 
 For `kernel/infra` PRs to `main`, a billing flag can qualify when the only change adds an exact
 match for one verified staging test org to an existing Boolean flag with a disabled fallback.

@@ -26,7 +26,8 @@ from pathlib import Path
 from typing import Any
 
 
-MAX_CHANGED_LINES = 50
+MAX_CHANGED_LINES = 50  # Outside test files.
+MAX_TOTAL_LINES = 1000  # Including test files, to bound the model input.
 CONTEXT_RADIUS = 30
 MAX_CONTEXT_LINES_PER_FILE = 400
 MAX_GUIDANCE_CHARS = 6000
@@ -92,6 +93,11 @@ DEFAULT_DENY_PATHS = (
     "**/*secret*",
     "**/*credential*",
 )
+
+# Files whose lines don't count toward MAX_CHANGED_LINES. Case-sensitive, unlike glob_to_regex:
+# Go compiles foo_Test.go into production.
+TEST_FILE = re.compile(
+    r"(?:.*/)?(?:[^/]*_test\.go|[^/]*\.(?:test|spec)\.(?:ts|tsx|js|jsx)|test_[^/]*\.py|[^/]*_test\.py)\Z")
 
 TIERS = ("zero", "low", "medium", "high")
 
@@ -218,8 +224,22 @@ def deny_patterns(extra: str) -> list[str]:
     return list(DEFAULT_DENY_PATHS) + [line for line in lines if line and not line.startswith("#")]
 
 
-def ineligible_reason(pr: dict[str, Any], files: list[dict[str, Any]], patterns: list[str],
-                      author_permission: str) -> str | None:
+def is_test_file(f: dict[str, Any]) -> bool:
+    # Both names of a rename must match, so moving production code into or out of a test counts.
+    # Deleting a test file counts too: that loses coverage.
+    return f["status"] != "removed" and all(TEST_FILE.match(path) for path in filter(None, (f["filename"], f.get("previous_filename"))))
+
+
+def size_reason(production: int, total: int) -> str | None:
+    if production > MAX_CHANGED_LINES:
+        return f"{production} changed lines outside tests (limit {MAX_CHANGED_LINES})"
+    if total > MAX_TOTAL_LINES:
+        return f"{total} changed lines including tests (limit {MAX_TOTAL_LINES})"
+    return None
+
+
+def silent_reason(pr: dict[str, Any], author_permission: str) -> str | None:
+    """Why a PR is skipped without a comment. Fork and bot runs have no secrets to post one with."""
     if pr.get("draft"):
         return "draft PR"
     head_repo = (pr["head"].get("repo") or {}).get("full_name")
@@ -231,9 +251,24 @@ def ineligible_reason(pr: dict[str, Any], files: list[dict[str, Any]], patterns:
     # and both the workflow token and the event payload report private members as CONTRIBUTOR.
     if author_permission not in ("admin", "write"):
         return "author does not have write access"
-    changed = pr["additions"] + pr["deletions"]
-    if changed > MAX_CHANGED_LINES:
-        return f"{changed} changed lines (limit {MAX_CHANGED_LINES})"
+    return None
+
+
+def production_lines(pr: dict[str, Any], files: list[dict[str, Any]]) -> int:
+    # Subtracted from the PR's total rather than summed over production files: GitHub truncates
+    # the files list on very large PRs, and a file missing from it must count as production.
+    # The two come from separate API calls, so never go below the production files listed.
+    tests = sum(f["additions"] + f["deletions"] for f in files if is_test_file(f))
+    listed = sum(f["additions"] + f["deletions"] for f in files)
+    return max(pr["additions"] + pr["deletions"], listed) - tests
+
+
+def ineligible_reason(pr: dict[str, Any], files: list[dict[str, Any]], patterns: list[str],
+                      author_permission: str) -> str | None:
+    reason = (silent_reason(pr, author_permission)
+              or size_reason(production_lines(pr, files), pr["additions"] + pr["deletions"]))
+    if reason:
+        return reason
     compiled = [(p, glob_to_regex(p)) for p in patterns]
     for f in files:
         for path in filter(None, (f["filename"], f.get("previous_filename"))):
@@ -355,7 +390,7 @@ def clip_diff(text: str) -> str:
 
 
 def count_changed_lines(patch: str) -> int:
-    """The + and - lines of a diff, which is what the changed-lines cap counts."""
+    """The + and - lines of a diff, which is what the size limits count."""
     lines = patch.split("\n")
     # Only the opening lines can be file headers; a deleted line whose content starts with
     # dashes is content and counts.
@@ -429,7 +464,8 @@ def build_input(pr: dict[str, Any], files: list[dict[str, Any]], guidance: str |
     out += ["</diff>", ""]
     snippets = []
     for f in files:
-        if f["filename"] in contents:
+        # Up to MAX_TOTAL_LINES of scattered test edits would flood the input with context.
+        if f["filename"] in contents and not is_test_file(f):
             patch = f.get("patch") or synthesized.get(f["filename"], "")
             for lo, hi, body in context_snippets(contents[f["filename"]], patch):
                 snippets += [f'<context path="{f["filename"]}" lines="{lo}-{hi}">', scrub(body), "</context>"]
@@ -483,7 +519,8 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path,
     existing = find_comment(gh.comments(number))
     # Checked apart from the comment, which someone may have deleted while the approval stands.
     approved = bool(bot_approvals(gh.reviews(number)))
-    reason = ineligible_reason(pr, files, deny_patterns(extra_deny), gh.permission(pr["user"]["login"]))
+    permission = gh.permission(pr["user"]["login"])
+    reason = ineligible_reason(pr, files, deny_patterns(extra_deny), permission)
     synthesized = {}
     staging_target_verified = False
     if reason is None:
@@ -500,7 +537,8 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path,
         # GitHub measures the diff and the line counts from, so base-branch changes made after
         # the branch point do not leak into the synthesized diff inverted.
         base_sha = gh.merge_base(pr["base"]["sha"], pr["head"]["sha"])
-        changed = pr["additions"] + pr["deletions"]
+        total = pr["additions"] + pr["deletions"]
+        production = production_lines(pr, files)
         for f in files:
             if "patch" not in f:
                 head = "" if f["status"] == "removed" else contents.get(f["filename"])
@@ -510,15 +548,19 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path,
                     break
                 synthesized[f["filename"]] = patch
                 # GitHub reports zero line counts for content it treats as binary, so the
-                # synthesized diff's own count is what the size cap sees for those files.
-                changed += count_changed_lines(patch) - (f["additions"] + f["deletions"])
-        if reason is None and changed > MAX_CHANGED_LINES:
-            reason = f"{changed} changed lines (limit {MAX_CHANGED_LINES})"
+                # synthesized diff's own count is what the size limits see for those files.
+                recount = count_changed_lines(patch) - (f["additions"] + f["deletions"])
+                total += recount
+                if not is_test_file(f):
+                    production += recount
+        if reason is None:
+            reason = size_reason(production, total)
         if reason is None:
             staging_target_verified = verified_staging_target(
                 gh, pr, files, base_sha, contents.get(STAGING_FLAGS_PATH), set(staging_test_org_ids.split()))
     if reason is None:
         (out / "input.md").write_text(build_input(pr, files, guidance, contents, synthesized))
+    explain_skip = reason is not None and silent_reason(pr, permission) is None
     gate = {
         "sha": pr["head"]["sha"],
         "eligible": reason is None,
@@ -527,12 +569,14 @@ def gather(gh: GitHub, number: int, extra_deny: str, out: Path,
         "comment_id": existing["id"] if existing else None,
         "previous": previous_data(existing["body"]) if existing else None,
         "approved": approved,
+        "explain_skip": explain_skip,
         "staging_target_verified": staging_target_verified,
     }
     (out / "gate.json").write_text(json.dumps(gate, indent=2))
     write_output("eligible", "true" if reason is None else "false")
     write_output("commented", "true" if existing else "false")
     write_output("approved", "true" if approved else "false")
+    write_output("explain_skip", "true" if explain_skip else "false")
     write_output("staging_target_verified", "true" if staging_target_verified else "false")
     print(f"eligible={reason is None} reason={reason} existing_comment={bool(existing)}")
     return gate
@@ -703,9 +747,9 @@ def comment(gh: GitHub, number: int, workdir: Path, run_url: str, approving: boo
             and not gate.get("staging_target_verified")):
         verdict["deny"] = True
         verdict["reason"] = "The workflow could not verify the staging test-org targeting exception."
-    # Stay silent only when there is neither a comment to correct nor an approval to withdraw.
+    # Stay silent only when there is no skip to explain, comment to correct or approval to withdraw.
     tracked = gate["comment_id"] or gate["approved"]
-    if not gate["eligible"] and not tracked:
+    if not gate["eligible"] and not tracked and not gate["explain_skip"]:
         return 0
     if failed and not tracked:
         return 1

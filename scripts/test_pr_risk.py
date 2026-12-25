@@ -261,13 +261,118 @@ class PRRiskTests(unittest.TestCase):
         self.assertIsNone(model_input)
         self.assertEqual((gh.created, gh.updated), ([], []))
 
-    def test_ineligible_without_comment_is_silent(self):
-        gh = FakeGitHub(pr(additions=200), [file()])
-        gate, code, model_input = self.run_pr(gh)
-        self.assertFalse(gate["eligible"])
-        self.assertEqual(code, 0)
-        self.assertIsNone(model_input)
-        self.assertEqual((gh.created, gh.updated), ([], []))
+    def test_skip_comment_says_why(self):
+        binary = file("bin/helper")
+        del binary["patch"]
+        cases = {
+            "200 changed lines outside tests (limit 50)": (pr(additions=200), file()),
+            "`go.mod` is on the deny list (`**/go.mod`)": (pr(), file("go.mod")),
+            "`bin/helper` has no reviewable text diff": (pr(), binary),
+        }
+        for reason, (pull, changed) in cases.items():
+            with self.subTest(reason=reason):
+                gh = FakeGitHub(pull, [changed])
+                gate, code, model_input = self.run_pr(gh, approving=True)
+                self.assertFalse(gate["eligible"])
+                self.assertTrue(gate["explain_skip"])
+                self.assertEqual(code, 0)
+                self.assertIsNone(model_input)
+                self.assertEqual((len(gh.created), gh.updated, gh.approved), (1, [], []))
+                self.assertIn("**Auto-approved: no**", gh.created[0])
+                self.assertIn(f"Not eligible: {reason}.", gh.created[0])
+
+    def test_drafts_forks_and_authors_without_write_access_are_silent(self):
+        # Also when the PR would be skipped for its size or a deny-listed path.
+        for size in (1, 200):
+            for name in ("a.yaml", "go.mod"):
+                for expected, pull, permission in (
+                        ("draft PR", pr(additions=size, draft=True), "write"),
+                        ("PR comes from a fork", pr(additions=size, fork=True), "write"),
+                        ("author does not have write access", pr(additions=size), "read")):
+                    with self.subTest(size=size, name=name, expected=expected):
+                        gh = FakeGitHub(pull, [file(name)], permission=permission)
+                        gate, code, _ = self.run_pr(gh)
+                        self.assertEqual(gate["reason"], expected)
+                        self.assertFalse(gate["explain_skip"])
+                        self.assertEqual(code, 0)
+                        self.assertEqual((gh.created, gh.updated), ([], []))
+
+    def test_explain_skip_step_output(self):
+        for pull, expected in ((pr(), "false"), (pr(additions=200), "true"), (pr(additions=200, fork=True), "false")):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                    pr_risk.gather(FakeGitHub(pull, [file()]), 7, "", Path(tmp))
+                self.assertIn(f"explain_skip={expected}\n", output.read_text())
+
+    def test_test_file_names(self):
+        cases = {
+            "foo_test.go": True, "a/b/foo_test.go": True, "a.test.ts": True, "a.test.tsx": True,
+            "a.test.js": True, "a.spec.jsx": True, "a/test_x.py": True, "x_test.py": True,
+            "foo_Test.go": False, "foo_test.GO": False, "a.Test.ts": False, "Test_x.py": False,
+            "foo_test.go.txt": False, "foo_test.go/main.go": False, "foo_test.go\n": False,
+            "testdata/a.go": False, "test/a.ts": False, "contest.go": False, "latest.ts": False,
+            "a.test.mjs": False, "mytest_x.py": False,
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(pr_risk.is_test_file(file(path)), expected)
+
+    def test_size_limits_with_test_files(self):
+        renamed = {"status": "renamed", "additions": 51}
+        cases = {
+            "test only": (51, [file("a_test.go", additions=51)], None),
+            "both at the limit": (1000, [file("a.go", additions=50), file("a_test.go", additions=950)], None),
+            "production over": (91, [file("a.go", additions=51), file("a_test.go", additions=40)],
+                                "51 changed lines outside tests (limit 50)"),
+            "total over": (1001, [file("a_test.go", additions=1001)],
+                           "1001 changed lines including tests (limit 1000)"),
+            "case trap": (51, [file("foo_Test.go", additions=51)], "51 changed lines outside tests (limit 50)"),
+            "test renamed": (51, [file("b_test.go", previous_filename="a_test.go", **renamed)], None),
+            "production to test": (51, [file("a_test.go", previous_filename="a.go", **renamed)],
+                                   "51 changed lines outside tests (limit 50)"),
+            "test to production": (51, [file("a.go", previous_filename="a_test.go", **renamed)],
+                                   "51 changed lines outside tests (limit 50)"),
+            "file missing from the list": (91, [file("a_test.go", additions=40)],
+                                           "51 changed lines outside tests (limit 50)"),
+            "deleted test": (51, [file("a_test.go", status="removed", additions=0, deletions=51)],
+                             "51 changed lines outside tests (limit 50)"),
+            "total older than the list": (60, [file("a.go", additions=60), file("a_test.go", additions=500)],
+                                          "60 changed lines outside tests (limit 50)"),
+            "deny-listed test": (1, [file("secret_test.go")], "`secret_test.go` is on the deny list (`**/*secret*`)"),
+        }
+        for name, (additions, files, reason) in cases.items():
+            with self.subTest(name):
+                gate, _, _ = self.run_pr(FakeGitHub(pr(additions=additions), files))
+                self.assertEqual(gate["reason"], reason)
+                self.assertEqual(gate["changed_lines"], additions)
+
+    def test_test_files_get_no_surrounding_code(self):
+        files = [file("a.go"), file("a_test.go")]
+        contents = {(f["filename"], "abc1234def"): "x\n" * 50 for f in files}
+        _, _, model_input = self.run_pr(FakeGitHub(pr(), files, contents=contents))
+        self.assertIn('<context path="a.go"', model_input)
+        self.assertNotIn('<context path="a_test.go"', model_input)
+        self.assertIn("### a_test.go", model_input)
+
+    def test_synthesized_test_diff_counts_toward_the_total_only(self):
+        # GitHub reports zero lines for both files, so only the recount sees their size.
+        cases = {
+            (60, 50): None,
+            (60, 51): "51 changed lines outside tests (limit 50)",
+            (1001, 0): "1001 changed lines including tests (limit 1000)",
+        }
+        for (test_lines, production_lines), reason in cases.items():
+            with self.subTest(reason=reason):
+                files, contents = [], {}
+                for name, count in (("a_test.go", test_lines), ("a.go", production_lines)):
+                    if count:
+                        f = file(name, status="added", additions=0)
+                        del f["patch"]
+                        files.append(f)
+                        contents[(name, "abc1234def")] = "row\n" * count
+                gate, _, _ = self.run_pr(FakeGitHub(pr(additions=0), files, contents=contents))
+                self.assertEqual(gate["reason"], reason)
 
     def test_patchless_data_file_is_classified(self):
         # GitHub renders no patch for a file with megabyte-long lines, such as the canvas
@@ -401,12 +506,12 @@ class PRRiskTests(unittest.TestCase):
         )
         gate, code, model_input = self.run_pr(gh)
         self.assertFalse(gate["eligible"])
-        self.assertEqual(gate["reason"], "60 changed lines (limit 50)")
+        self.assertEqual(gate["reason"], "60 changed lines outside tests (limit 50)")
         self.assertEqual(code, 0)
         self.assertIsNone(model_input)
-        self.assertEqual((gh.created, gh.updated), ([], []))
+        self.assertEqual((len(gh.created), gh.updated), (1, []))
 
-    def test_patchless_binary_stays_ineligible_and_silent(self):
+    def test_patchless_binary_stays_ineligible(self):
         # Binary or unfetchable content returns None from file_at; the decode and NUL paths
         # are covered directly in test_file_at_treats_binary_content_as_missing.
         binary = file("bin/helper", additions=0, changes=0)
@@ -417,7 +522,7 @@ class PRRiskTests(unittest.TestCase):
         self.assertEqual(gate["reason"], "`bin/helper` has no reviewable text diff")
         self.assertEqual(code, 0)
         self.assertIsNone(model_input)
-        self.assertEqual((gh.created, gh.updated), ([], []))
+        self.assertEqual((len(gh.created), gh.updated), (1, []))
 
     def test_pure_rename_without_patch_stays_ineligible(self):
         renamed = file("b.yaml", status="renamed", previous_filename="a.yaml", additions=0, changes=0)
@@ -429,7 +534,7 @@ class PRRiskTests(unittest.TestCase):
         self.assertFalse(gate["eligible"])
         self.assertEqual(gate["reason"], "`b.yaml` has no reviewable text diff")
         self.assertIsNone(model_input)
-        self.assertEqual((gh.created, gh.updated), ([], []))
+        self.assertEqual((len(gh.created), gh.updated), (1, []))
 
     def test_long_patch_lines_are_clipped(self):
         long_line = "+  - " + "z" * 900
@@ -743,7 +848,13 @@ class PRRiskTests(unittest.TestCase):
         self.assertEqual(order, sorted(order, key=names.index))
         self.assertEqual(steps["Generate app token"]["with"]["permission-pull-requests"], "write")
         self.assertEqual(steps["Comment"]["env"]["APPROVE"], "${{ inputs.approve }}")
-        self.assertIn("steps.gather.outputs.approved == 'true'", steps["Generate app token"]["if"])
+        for output in ("eligible", "commented", "approved", "explain_skip"):
+            self.assertIn(f"steps.gather.outputs.{output} == 'true'", steps["Generate app token"]["if"])
+        # Losing only a skip comment must not fail the check; losing anything else still does.
+        self.assertEqual(steps["Generate app token"]["continue-on-error"],
+                         "${{ steps.gather.outputs.eligible != 'true' && steps.gather.outputs.commented != 'true'"
+                         " && steps.gather.outputs.approved != 'true' }}")
+        self.assertIn("steps.app-token.outcome == 'success'", steps["Comment"]["if"])
         self.assertEqual(steps["Gather"]["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(steps["Gather"]["env"]["STAGING_TEST_ORG_IDS"],
                          "${{ vars.PR_RISK_STAGING_TEST_ORG_IDS }}")
